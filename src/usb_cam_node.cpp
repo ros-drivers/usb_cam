@@ -44,9 +44,7 @@ UsbCamNode::UsbCamNode(const rclcpp::NodeOptions & node_options)
   m_camera(new usb_cam::UsbCam()),
   m_image_msg(new sensor_msgs::msg::Image()),
   m_compressed_img_msg(nullptr),
-  m_image_publisher(std::make_shared<image_transport::CameraPublisher>(
-      image_transport::create_camera_publisher(*this, BASE_TOPIC_NAME,
-      rclcpp::QoS {100}))),
+  m_image_publisher(nullptr),
   m_compressed_image_publisher(nullptr),
   m_compressed_cam_info_publisher(nullptr),
   m_parameters(),
@@ -187,17 +185,21 @@ void UsbCamNode::init()
     RCLCPP_WARN(this->get_logger(), "Skipping V4L2 device availability check by request.");
   }
 
-  // if pixel format is equal to 'mjpeg', i.e. raw mjpeg stream, initialize compressed image message
-  // and publisher
-  if (m_parameters.pixel_format_name == "mjpeg") {
+  // if pixel format is equal to 'raw_mjpeg', i.e. raw mjpeg stream, initialize compressed image
+  // message and publisher directly without creating an image_transport publisher
+  if (m_parameters.pixel_format_name == "raw_mjpeg") {
     m_compressed_img_msg.reset(new sensor_msgs::msg::CompressedImage());
     m_compressed_img_msg->header.frame_id = m_parameters.frame_id;
+    m_compressed_img_msg->format = "jpeg";
     m_compressed_image_publisher =
       this->create_publisher<sensor_msgs::msg::CompressedImage>(
       std::string(BASE_TOPIC_NAME) + "/compressed", rclcpp::QoS(100));
     m_compressed_cam_info_publisher =
       this->create_publisher<sensor_msgs::msg::CameraInfo>(
       "camera_info", rclcpp::QoS(100));
+  } else {
+    m_image_publisher = std::make_shared<image_transport::CameraPublisher>(
+      image_transport::create_camera_publisher(*this, BASE_TOPIC_NAME, rclcpp::QoS {100}));
   }
 
   m_image_msg->header.frame_id = m_parameters.frame_id;
@@ -283,6 +285,9 @@ void UsbCamNode::assign_params(const std::vector<rclcpp::Parameter> & parameters
       m_parameters.io_method_name = parameter.value_to_string();
     } else if (parameter.get_name() == "pixel_format") {
       m_parameters.pixel_format_name = parameter.value_to_string();
+      if (m_parameters.pixel_format_name == "mjpeg") {
+        m_parameters.pixel_format_name = "raw_mjpeg";
+      }
     } else if (parameter.get_name() == "av_device_format") {
       m_parameters.av_device_format = parameter.value_to_string();
     } else if (parameter.get_name() == "video_device") {
@@ -388,7 +393,7 @@ void UsbCamNode::set_v4l2_params()
 bool UsbCamNode::take_and_send_image()
 {
   // Only resize if required
-  if (sizeof(m_image_msg->data) != m_camera->get_image_size_in_bytes()) {
+  if (m_image_msg->data.size() != m_camera->get_image_size_in_bytes()) {
     m_image_msg->width = m_camera->get_image_width();
     m_image_msg->height = m_camera->get_image_height();
     m_image_msg->encoding = m_camera->get_pixel_format()->ros();
@@ -415,14 +420,19 @@ bool UsbCamNode::take_and_send_image()
 
 bool UsbCamNode::take_and_send_image_mjpeg()
 {
-  // Only resize if required
-  if (sizeof(m_compressed_img_msg->data) != m_camera->get_image_size_in_bytes()) {
-    m_compressed_img_msg->format = "jpeg";
-    m_compressed_img_msg->data.resize(m_camera->get_image_size_in_bytes());
-  }
+  m_compressed_img_msg->format = "jpeg";
+  // Ensure buffer is large enough for the incoming V4L2 MJPEG frame
+  m_compressed_img_msg->data.resize(m_camera->get_image_size_in_bytes());
 
-  // grab the image, pass image msg buffer to fill
-  m_camera->get_image(reinterpret_cast<char *>(&m_compressed_img_msg->data[0]));
+  // grab the image, pass compressed image msg buffer to fill directly
+  m_camera->get_image(reinterpret_cast<char *>(m_compressed_img_msg->data.data()));
+
+  const size_t bytes_used = m_camera->get_image_bytes_used();
+  if (bytes_used == 0) {
+    m_compressed_img_msg->data.clear();
+    return false;
+  }
+  m_compressed_img_msg->data.resize(bytes_used);
 
   auto stamp = m_camera->get_image_timestamp();
   m_compressed_img_msg->header.stamp.sec = stamp.tv_sec;
@@ -453,7 +463,7 @@ void UsbCamNode::update()
     // If the camera exposure longer higher than the framerate period
     // then that caps the framerate.
     // auto t0 = now();
-    bool isSuccessful = (m_parameters.pixel_format_name == "mjpeg") ?
+    bool isSuccessful = (m_parameters.pixel_format_name == "raw_mjpeg") ?
       take_and_send_image_mjpeg() :
       take_and_send_image();
     if (!isSuccessful) {
@@ -464,10 +474,12 @@ void UsbCamNode::update()
 
 void UsbCamNode::publish()
 {
-  if (m_parameters.pixel_format_name == "mjpeg") {
-    m_compressed_image_publisher->publish(*m_compressed_img_msg);
-    m_compressed_cam_info_publisher->publish(*m_camera_info_msg);
-  } else {
+  if (m_parameters.pixel_format_name == "raw_mjpeg") {
+    if (!m_compressed_img_msg->data.empty()) {
+      m_compressed_image_publisher->publish(*m_compressed_img_msg);
+      m_compressed_cam_info_publisher->publish(*m_camera_info_msg);
+    }
+  } else if (!m_image_msg->data.empty()) {
     m_image_publisher->publish(*m_image_msg, *m_camera_info_msg);
   }
 }
