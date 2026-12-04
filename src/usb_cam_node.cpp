@@ -29,8 +29,11 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 #include <filesystem>
+
+#include "opencv2/imgcodecs.hpp"
 #include "usb_cam/usb_cam_node.hpp"
 #include "usb_cam/utils.hpp"
 
@@ -185,12 +188,10 @@ void UsbCamNode::init()
     RCLCPP_WARN(this->get_logger(), "Skipping V4L2 device availability check by request.");
   }
 
-  // if pixel format is equal to 'raw_mjpeg', i.e. raw mjpeg stream, initialize compressed image
-  // message and publisher directly without creating an image_transport publisher
+  // Use direct publishers for MJPEG so image_transport never recompresses the camera's JPEG.
   if (m_parameters.pixel_format_name == "raw_mjpeg") {
-    m_compressed_img_msg.reset(new sensor_msgs::msg::CompressedImage());
-    m_compressed_img_msg->header.frame_id = m_parameters.frame_id;
-    m_compressed_img_msg->format = "jpeg";
+    m_mjpeg_raw_image_publisher =
+      this->create_publisher<sensor_msgs::msg::Image>(BASE_TOPIC_NAME, rclcpp::QoS(100));
     m_compressed_image_publisher =
       this->create_publisher<sensor_msgs::msg::CompressedImage>(
       std::string(BASE_TOPIC_NAME) + "/compressed", rclcpp::QoS(100));
@@ -420,7 +421,12 @@ bool UsbCamNode::take_and_send_image()
 
 bool UsbCamNode::take_and_send_image_mjpeg()
 {
-  m_compressed_img_msg->format = "jpeg";
+  if (!m_compressed_img_msg) {
+    m_compressed_img_msg = std::make_unique<sensor_msgs::msg::CompressedImage>();
+    m_compressed_img_msg->header.frame_id = m_parameters.frame_id;
+    m_compressed_img_msg->format = "jpeg";
+  }
+
   // Ensure buffer is large enough for the incoming V4L2 MJPEG frame
   m_compressed_img_msg->data.resize(m_camera->get_image_size_in_bytes());
 
@@ -444,6 +450,38 @@ bool UsbCamNode::take_and_send_image_mjpeg()
   return true;
 }
 
+void UsbCamNode::publish_mjpeg_raw()
+{
+  if (m_mjpeg_raw_image_publisher->get_subscription_count() == 0 &&
+    m_mjpeg_raw_image_publisher->get_intra_process_subscription_count() == 0)
+  {
+    return;
+  }
+
+  cv::Mat decoded;
+  try {
+    auto & data = m_compressed_img_msg->data;
+    const cv::Mat jpeg(1, static_cast<int>(data.size()), CV_8UC1, data.data());
+    decoded = cv::imdecode(jpeg, cv::IMREAD_COLOR | cv::IMREAD_IGNORE_ORIENTATION);
+  } catch (const cv::Exception & error) {
+    RCLCPP_WARN_THROTTLE(
+      this->get_logger(), *this->get_clock(), 5000, "MJPEG decode failed: %s", error.what());
+    return;
+  }
+  if (decoded.empty()) {
+    RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000, "MJPEG decode failed");
+    return;
+  }
+
+  m_image_msg->header = m_compressed_img_msg->header;
+  m_image_msg->width = decoded.cols;
+  m_image_msg->height = decoded.rows;
+  m_image_msg->encoding = usb_cam::constants::BGR8;
+  m_image_msg->step = decoded.cols * decoded.elemSize();
+  m_image_msg->data.assign(decoded.data, decoded.data + decoded.total() * decoded.elemSize());
+  m_mjpeg_raw_image_publisher->publish(*m_image_msg);
+}
+
 rcl_interfaces::msg::SetParametersResult UsbCamNode::parameters_callback(
   const std::vector<rclcpp::Parameter> & parameters)
 {
@@ -463,7 +501,7 @@ void UsbCamNode::update()
     // If the camera exposure longer higher than the framerate period
     // then that caps the framerate.
     // auto t0 = now();
-    bool isSuccessful = (m_parameters.pixel_format_name == "raw_mjpeg") ?
+    bool isSuccessful = m_compressed_image_publisher ?
       take_and_send_image_mjpeg() :
       take_and_send_image();
     if (!isSuccessful) {
@@ -474,9 +512,10 @@ void UsbCamNode::update()
 
 void UsbCamNode::publish()
 {
-  if (m_parameters.pixel_format_name == "raw_mjpeg") {
-    if (!m_compressed_img_msg->data.empty()) {
-      m_compressed_image_publisher->publish(*m_compressed_img_msg);
+  if (m_compressed_image_publisher) {
+    if (m_compressed_img_msg && !m_compressed_img_msg->data.empty()) {
+      publish_mjpeg_raw();
+      m_compressed_image_publisher->publish(std::move(m_compressed_img_msg));
       m_compressed_cam_info_publisher->publish(*m_camera_info_msg);
     }
   } else if (!m_image_msg->data.empty()) {
