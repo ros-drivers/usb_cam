@@ -81,9 +81,15 @@ void UsbCam::process_image(const char * src, char * & dest, const int & bytes_us
   // TODO(flynneva): could we skip the copy here somehow?
   // If no conversion required, just copy the image from V4L2 buffer
   if (m_image.pixel_format->requires_conversion() == false) {
-    memcpy(dest, src, m_image.size_in_bytes);
+    const size_t copy_size = (bytes_used > 0) ?
+      std::min(static_cast<size_t>(bytes_used), m_image.size_in_bytes) : 0;
+    if (copy_size > 0) {
+      memcpy(dest, src, copy_size);
+    }
+    m_image.bytes_used = copy_size;
   } else {
     m_image.pixel_format->convert(src, dest, bytes_used);
+    m_image.bytes_used = m_image.size_in_bytes;
   }
 }
 
@@ -92,6 +98,8 @@ void UsbCam::read_frame()
   struct v4l2_buffer buf;
   unsigned int i;
   int len;
+
+  m_image.bytes_used = 0;
 
   switch (m_io) {
     case io_method_t::IO_METHOD_READ:
@@ -438,6 +446,13 @@ void UsbCam::init_device()
   // Note VIDIOC_S_FMT may change width and height
   if (-1 == usb_cam::utils::xioctl(m_fd, static_cast<int>(VIDIOC_S_FMT), &m_image.v4l2_fmt)) {
     throw strerror(errno);
+  }
+
+  if (m_image.pixel_format->v4l2() == V4L2_PIX_FMT_MJPEG &&
+    !m_image.pixel_format->requires_conversion() &&
+    m_image.v4l2_fmt.fmt.pix.sizeimage > m_image.size_in_bytes)
+  {
+    m_image.size_in_bytes = m_image.v4l2_fmt.fmt.pix.sizeimage;
   }
 
   struct v4l2_streamparm stream_params;
